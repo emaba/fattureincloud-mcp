@@ -268,6 +268,35 @@ def test_pending_empty_channel_is_asked_again_without_options(server):
     assert (result["returned"], result["complete"]) == (1, True)
 
 
+COUNTERS = {"agyo": 3, "mail": 0, "browser": 0}
+
+
+@pytest.mark.parametrize("args,expected", [({}, 3), ({"type": "agyo"}, 3), ({"type": "mail"}, 0)])
+def test_pending_total_comes_from_channel_counters(server, args, expected):
+    """The API repeats the overall total on every channel."""
+    urls = []
+
+    def api(url):
+        urls.append(url)
+        rows = [_pending(i) for i in (1, 2, 3)] if "type=agyo" in url else []
+        return _raw({"last_page": 1, "total": 3, "counters": COUNTERS, "data": rows})
+    with _patch_pending(server, api):
+        result = _call(server, "list_pending_received_documents", args)
+    assert (result["total"], result["returned"], result["complete"]) == (expected, expected, True)
+    assert "warning" not in result
+    assert len(urls) == len(result["channels"])
+
+
+def test_pending_documents_missing_from_a_counted_channel_are_reported(server):
+    answer = {"last_page": 1, "total": 3, "counters": {"mail": 3}, "links": [], "path": "p", "data": []}
+    with _patch_pending(server, lambda url: _raw(answer)):
+        result = _call(server, "list_pending_received_documents", {"type": "mail"})
+    assert (result["total"], result["complete"]) == (3, False)
+    assert result["channels"]["mail"]["api_answer_without_documents"] == {
+        "last_page": 1, "total": 3, "counters": {"mail": 3}}
+    assert "mail" in result["warning"]
+
+
 def test_pending_announced_but_not_sent_is_reported(server):
     def api(url):
         rows = [_pending(i) for i in (1, 2, 3)] if "type=agyo" in url else []

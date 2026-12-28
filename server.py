@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fatture in Cloud MCP Server - v2.1.2
+"""Fatture in Cloud MCP Server - v2.1.3
 
 MCP Server per integrare Fatture in Cloud con Claude AI.
 Permette di gestire fatture elettroniche italiane tramite conversazione.
@@ -731,11 +731,17 @@ def _list_pending_page(**kwargs):
     payload = json.loads(response.data)
     if not isinstance(payload.get("data"), list):
         raise ValueError("risposta inattesa dall'API: manca l'elenco 'data'")
+    # `total` counts the documents of every channel, whatever `type` was asked for;
+    # the figure for each channel is in `counters`.
+    total = (payload.get("counters") or {}).get(kwargs["type"])
+    if total is None:
+        total = payload.get("total")
     return SimpleNamespace(
         # What the API said about the page, to diagnose a total without documents
-        meta={k: v for k, v in payload.items() if k != "data" and not k.endswith("_url")},
+        meta={k: v for k, v in payload.items()
+              if k not in ("data", "links", "path") and not k.endswith("_url")},
         last_page=payload.get("last_page"),
-        total=payload.get("total"),
+        total=total,
         data=[SimpleNamespace(id=d.get("id"), to_dict=lambda d=d: d) for d in payload["data"]],
     )
 

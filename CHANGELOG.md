@@ -1,5 +1,8 @@
 # Changelog
 
+## v2.1.3
+- FIX: `list_pending_received_documents` reported missing documents that do not exist. The API's `total` covers every channel whatever `type` is requested; the expected number now comes from `counters`, which is per channel.
+
 ## v2.1.2
 - FIX: tool calls ran on the event loop, so parallel calls queued up and blocked even pings until clients gave up. Reads now run side by side (up to 4); writes still run one at a time.
 - FIX: every GET is retried up to 3 times on 502, 503 and 504. Writes are not, since they may have gone through. 429 is retried for any request, unless `Retry-After` exceeds 60 seconds.
