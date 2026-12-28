@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.2
+- FIX: tool calls ran on the event loop, so parallel calls queued up and blocked even pings until clients gave up. Reads now run side by side (up to 4); writes still run one at a time.
+- FIX: every GET is retried up to 3 times on 502, 503 and 504. Writes are not, since they may have gone through. 429 is retried for any request, unless `Retry-After` exceeds 60 seconds.
+- CHANGE: `list_pending_received_documents` reports each channel separately in `channels`. When the API announces documents without sending any, the request is repeated with only the required parameters; if still empty, the API's answer is included.
+
 ## v2.1.1
 - FIX: `list_pending_received_documents` failed on every document whose `date` carries a time: the API sends a datetime, the SDK model only accepts dates. The raw response is read instead, and HTTP errors are still raised.
 - FIX: `get_situation` costs ignored `self_invoice` documents (foreign suppliers). They are now included for their taxable amount only (reverse-charge VAT is not paid to the supplier). Those already registered as an expense (same supplier and taxable amount, same number or dates within 31 days) are left out and listed in the new `autofatture_estere` field.

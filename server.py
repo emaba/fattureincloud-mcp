@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fatture in Cloud MCP Server - v2.1.1
+"""Fatture in Cloud MCP Server - v2.1.2
 
 MCP Server per integrare Fatture in Cloud con Claude AI.
 Permette di gestire fatture elettroniche italiane tramite conversazione.
@@ -10,10 +10,12 @@ License: MIT
 
 import calendar
 import json
+import asyncio
 import os
 import time
 import traceback
 from datetime import date, datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import fattureincloud_python_sdk as fic
@@ -24,6 +26,7 @@ from fattureincloud_python_sdk.api.clients_api import ClientsApi
 from fattureincloud_python_sdk.api.companies_api import CompaniesApi
 from fattureincloud_python_sdk.api.info_api import InfoApi
 from fattureincloud_python_sdk.exceptions import ApiException
+from urllib3.util.retry import Retry
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -48,6 +51,9 @@ SENDER_EMAIL = os.getenv("FIC_SENDER_EMAIL", "")
 
 configuration = fic.Configuration()
 configuration.access_token = ACCESS_TOKEN
+# Connection errors only: _call_api_with_retry handles HTTP statuses, because
+# urllib3 would sleep for any Retry-After, however long.
+configuration.retries = Retry(3, respect_retry_after_header=False)
 api_client = fic.ApiClient(configuration)
 
 issued_api = IssuedDocumentsApi(api_client)
@@ -71,8 +77,9 @@ RECEIVED_TYPE_ALIASES = {"credit_note": "passive_credit_note"}
 # Channels a document in "Acquisti > Da registrare" can come from (agyo = SDI).
 PENDING_TYPES = ("agyo", "mail", "browser")
 
-RATE_LIMIT_RETRIES = 3
-RATE_LIMIT_MAX_WAIT = 60
+HTTP_RETRIES = 3
+RETRY_MAX_WAIT = 60
+GATEWAY_ERRORS = (502, 503, 504)
 
 
 def enum_value(v):
@@ -608,7 +615,7 @@ async def list_tools():
         ),
         Tool(
             name="list_pending_received_documents",
-            description="Lista documenti passivi in attesa ('Acquisti > Da registrare'): ricevuti ma non ancora registrati tra le spese, quindi assenti da list_received_documents e get_situation. Restituisce {total, returned, complete, documents}. Read-only: la registrazione si fa solo dal sito di Fatture in Cloud.",
+            description="Lista documenti passivi in attesa ('Acquisti > Da registrare'): ricevuti ma non ancora registrati tra le spese, quindi assenti da list_received_documents e get_situation. Restituisce {total, returned, complete, channels, documents}; channels dà il dettaglio per canale. Read-only: la registrazione si fa solo dal sito di Fatture in Cloud.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -683,22 +690,28 @@ async def list_tools():
     ]
 
 
-def _call_with_backoff(api_fn, **kwargs):
-    """Retry on 429, honouring Retry-After when it is short enough to wait."""
-    for attempt in range(RATE_LIMIT_RETRIES + 1):
+_send = api_client.call_api
+
+
+def _call_api_with_retry(method, *args, **kwargs):
+    """Send a request, retrying on 429 (any method: it was not processed) and on
+    502/503/504 (GET only: a write may have gone through despite the error)."""
+    for attempt in range(HTTP_RETRIES + 1):
+        response = _send(method, *args, **kwargs)
+        retryable = response.status == 429 or (method == "GET" and response.status in GATEWAY_ERRORS)
+        if not retryable or attempt == HTTP_RETRIES:
+            return response
         try:
-            return api_fn(**kwargs)
-        except ApiException as e:
-            if e.status != 429 or attempt == RATE_LIMIT_RETRIES:
-                raise
-            headers = {k.lower(): v for k, v in dict(e.headers or {}).items()}
-            try:
-                wait = float(headers.get("retry-after"))
-            except (TypeError, ValueError):
-                wait = 2 ** attempt
-            if wait > RATE_LIMIT_MAX_WAIT:
-                raise
-            time.sleep(max(wait, 0))
+            wait = float(response.headers.get("Retry-After"))
+        except (TypeError, ValueError):
+            wait = 2 ** attempt
+        if wait > RETRY_MAX_WAIT:
+            return response
+        response.read()
+        time.sleep(max(wait, 0))
+
+
+api_client.call_api = _call_api_with_retry
 
 
 def _list_pending_page(**kwargs):
@@ -719,6 +732,8 @@ def _list_pending_page(**kwargs):
     if not isinstance(payload.get("data"), list):
         raise ValueError("risposta inattesa dall'API: manca l'elenco 'data'")
     return SimpleNamespace(
+        # What the API said about the page, to diagnose a total without documents
+        meta={k: v for k, v in payload.items() if k != "data" and not k.endswith("_url")},
         last_page=payload.get("last_page"),
         total=payload.get("total"),
         data=[SimpleNamespace(id=d.get("id"), to_dict=lambda d=d: d) for d in payload["data"]],
@@ -786,7 +801,7 @@ def _list_all(api_fn, **kwargs):
     total = None
     while page <= last_page:
         try:
-            response = _call_with_backoff(api_fn, per_page=100, page=page, **kwargs)
+            response = api_fn(per_page=100, page=page, **kwargs)
         except Exception as e:
             raise RuntimeError(
                 f"Lettura interrotta alla pagina {page}"
@@ -808,8 +823,20 @@ def _list_all(api_fn, **kwargs):
     return SimpleNamespace(data=data, total=total, complete=len(data) == total)
 
 
+# The SDK is synchronous: run on the event loop, one slow read would stall every
+# other request, pings included. Reads run side by side; writes one at a time.
+_read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="fic-read")
+_write_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fic-write")
+
+
 @app.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
+    read_only = {t.name for t in await list_tools() if t.annotations and t.annotations.readOnlyHint}
+    pool = _read_pool if name in read_only else _write_pool
+    return await asyncio.get_running_loop().run_in_executor(pool, _run_tool, name, arguments)
+
+
+def _run_tool(name: str, arguments: dict) -> list[TextContent]:
     try:
         if name == "list_invoices":
             year = arguments.get("year", 2024)
@@ -1454,13 +1481,27 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         elif name == "list_pending_received_documents":
             query = arguments.get("query")
             source = arguments.get("type")
-            fetched, docs = [], []
+            fetched, docs, channels = [], [], {}
             for pending_type in ([source] if source else PENDING_TYPES):
                 response = _list_all(
                     _list_pending_page,
                     company_id=COMPANY_ID, type=pending_type, fieldset="detailed",
                 )
+                api_answer = None
+                if response.total and not response.data:
+                    # Documents announced but not sent: ask again with nothing but
+                    # the required parameters, in case one of ours hides them.
+                    bare = _list_pending_page(company_id=COMPANY_ID, type=pending_type)
+                    if bare.data:
+                        response = _list_all(_list_pending_page, company_id=COMPANY_ID, type=pending_type)
+                    else:
+                        api_answer = bare.meta
                 fetched.append(response)
+                channels[pending_type] = {
+                    "total": response.total, "received": len(response.data), "complete": response.complete,
+                }
+                if api_answer is not None:
+                    channels[pending_type]["api_answer_without_documents"] = api_answer
                 for doc in response.data:
                     d = doc_to_dict(doc)
                     # "emssion_date" is how the API spells it
@@ -1481,7 +1522,16 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                         "total": d.get("amount_gross"),
                         "import_error": d.get("import_error"),
                     })
-            return [TextContent(type="text", text=json.dumps(list_result("documents", docs, *fetched, query=query), indent=2, ensure_ascii=False))]
+            result = list_result("documents", docs, *fetched, query=query)
+            result["channels"] = channels
+            empty = [c for c, info in channels.items() if "api_answer_without_documents" in info]
+            if empty:
+                result["warning"] = (
+                    f"Per {', '.join(empty)} l'API dichiara dei documenti ma non ne invia nessuno, neanche "
+                    "ripetendo la richiesta senza filtri. O non li espone, o il totale dichiarato non è del "
+                    "singolo canale: confrontare con 'Acquisti > Da registrare' sul sito."
+                )
+            return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "get_situation":
             year = arguments.get("year", datetime.now().year)
@@ -1752,5 +1802,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    import asyncio
     asyncio.run(main())

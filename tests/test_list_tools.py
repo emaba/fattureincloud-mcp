@@ -7,6 +7,7 @@ import asyncio
 import importlib
 import json
 import sys
+import threading
 
 import pytest
 from unittest.mock import MagicMock, patch
@@ -114,21 +115,68 @@ def test_duplicates_dropped_and_mismatch_reported(server):
     assert "warning" in result
 
 
-def test_rate_limit_retries_then_succeeds(server):
-    ok = _response(ListReceivedDocumentsResponse, [_received(1)])
-    limited = ApiException(status=429)
-    limited.headers = {"Retry-After": "7"}
-    with _patch_received(server, [limited, ApiException(status=429), ok]):
-        assert _call(server, "list_received_documents", {"year": 2026})["returned"] == 1
-    assert [c.args[0] for c in server.time.sleep.call_args_list] == [7, 2]
+def _patch_http(server, answers):
+    """Fake the transport under the retry logic: answers are (status, headers)."""
+    ok = json.dumps({"current_page": 1, "last_page": 1, "total": 0, "data": []}).encode()
+    responses = [MagicMock(status=status, reason="", headers=headers, data=ok,
+                           **{"read.return_value": ok, "getheaders.return_value": headers,
+                              "getheader.return_value": "application/json"})
+                 for status, headers in answers]
+    for resp in responses:
+        resp.response = resp
+    return patch.object(server.api_client.rest_client, "request", side_effect=responses)
+
+
+READS = [("list_received_documents", {"year": 2026}), ("list_pending_received_documents", {"type": "agyo"})]
+
+
+@pytest.mark.parametrize("tool,args", READS)
+def test_reads_retry_on_rate_limit_and_gateway_errors(server, tool, args):
+    with _patch_http(server, [(429, {"Retry-After": "7"}), (502, {}), (504, {}), (200, {})]) as http:
+        assert _call(server, tool, args)["complete"] is True
+    assert http.call_count == 4
+    assert [c.args[0] for c in server.time.sleep.call_args_list] == [7, 2, 4]
+
+
+@pytest.mark.parametrize("tool,args", READS)
+def test_reads_report_persistent_gateway_error(server, tool, args):
+    with _patch_http(server, [(503, {})] * 4) as http:
+        assert _text(server, tool, args).startswith("Errore: Lettura interrotta alla pagina 1")
+    assert http.call_count == 4
 
 
 def test_rate_limit_gives_up_when_wait_is_too_long(server):
-    limited = ApiException(status=429)
-    limited.headers = {"Retry-After": "3000"}
-    with _patch_received(server, limited):
+    with _patch_http(server, [(429, {"Retry-After": "3000"})]):
         assert _text(server, "list_received_documents", {"year": 2026}).startswith("Errore")
     server.time.sleep.assert_not_called()
+
+
+def test_writes_are_not_repeated_on_gateway_errors(server):
+    with _patch_http(server, [(502, {})]) as http:
+        text = _text(server, "create_received_document", {"supplier_name": "X", "amount_net": 1})
+    assert text.startswith("Errore")
+    assert http.call_count == 1
+
+
+@pytest.mark.parametrize("tool,side_by_side", [("list_clients", True), ("send_to_sdi", False)])
+def test_reads_run_in_parallel_and_writes_one_at_a_time(server, tool, side_by_side):
+    running, peak, lock = 0, 0, threading.Lock()
+
+    def slow(name, arguments):
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        threading.Event().wait(0.1)
+        with lock:
+            running -= 1
+        return []
+
+    async def three():
+        await asyncio.gather(*(server.call_tool(tool, {}) for _ in range(3)))
+    with patch.object(server, "_run_tool", slow):
+        asyncio.run(three())
+    assert peak == (3 if side_by_side else 1)
 
 
 def test_situation_collected_outstanding_and_margin(server):
@@ -203,11 +251,33 @@ def test_pending_http_error_is_not_an_empty_list(server):
         assert _text(server, "list_pending_received_documents", {}).startswith("Errore")
 
 
-def test_pending_retries_on_rate_limit(server):
-    answers = [_raw({}, 429, {"Retry-After": "3"}), _raw({"last_page": 1, "total": 0, "data": []})]
-    with _patch_pending(server, lambda url: answers.pop(0)):
-        assert _call(server, "list_pending_received_documents", {"type": "agyo"})["complete"] is True
-    server.time.sleep.assert_called_once_with(3)
+def test_pending_documents_with_empty_fields_are_listed(server):
+    rows = [{"id": 7}, {"id": None, "date": None, "supplier_name": None}]
+    with _patch_pending(server, lambda url: _raw({"last_page": 1, "total": 2, "data": rows})):
+        result = _call(server, "list_pending_received_documents", {"type": "mail"})
+    assert (result["returned"], result["complete"]) == (2, True)
+    assert "warning" not in result
+
+
+def test_pending_empty_channel_is_asked_again_without_options(server):
+    def api(url):
+        rows = [] if "fieldset" in url else [{"id": 7}]
+        return _raw({"last_page": 1, "total": 1, "data": rows})
+    with _patch_pending(server, api):
+        result = _call(server, "list_pending_received_documents", {"type": "mail"})
+    assert (result["returned"], result["complete"]) == (1, True)
+
+
+def test_pending_announced_but_not_sent_is_reported(server):
+    def api(url):
+        rows = [_pending(i) for i in (1, 2, 3)] if "type=agyo" in url else []
+        return _raw({"last_page": 1, "total": 3, "next_page_url": "u", "data": rows})
+    with _patch_pending(server, api):
+        result = _call(server, "list_pending_received_documents", {})
+    assert (result["returned"], result["complete"]) == (3, False)
+    assert result["channels"]["agyo"] == {"total": 3, "received": 3, "complete": True}
+    assert result["channels"]["mail"]["api_answer_without_documents"] == {"last_page": 1, "total": 3}
+    assert "mail, browser" in result["warning"]
 
 
 def _situation(server, **received):
