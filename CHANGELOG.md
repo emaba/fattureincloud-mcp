@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.1.0
+- FIX: `get_situation` always reported `incassato` = 0 and no `prossime_scadenze`, because SDK enum members were compared with plain strings. `da_incassare` is now the sum of unpaid instalments, less unpaid credit notes. `get_invoice` payment statuses are now `paid` / `not_paid` instead of `PAID` / `NOT_PAID`.
+- FIX: `get_situation` margin subtracted net costs from VAT-inclusive revenue. `margine_lordo` is now computed on taxable amounts (new `ricavi_imponibile`, `costi_imponibile`), `costi_totali` is VAT-inclusive like the revenue figures, and received credit notes are subtracted from costs (new `note_credito_passive`).
+- FIX: `list_received_documents` returned `number: null`; it now returns the supplier's invoice number, and `total` is the gross amount (the SDK's `to_dict()` drops it). New `amount_net`, `amount_vat`. `get_received_document` returns `amount_gross` too.
+- FIX: `credit_note` is accepted as an alias of `passive_credit_note` for received documents (was a 422), in both `list_received_documents` and `create_received_document`.
+- CHANGE (response shape): `list_invoices`, `list_received_documents` and `list_clients` return `{total, returned, complete, documents|clients}` instead of a bare array. A failing page raises an error, never a partial list. `check_numeration` and `get_situation` report completeness too.
+- CHANGE: paginated reads use a stable sort, drop duplicates, and retry on 429. `query` also matches the document number.
+- NEW: `list_pending_received_documents` (read-only) lists documents in "Da registrare". Requires `fattureincloud-python-sdk>=2.1.5`.
+
 ## v2.0.1
 - FIX: `list_invoices`, `list_received_documents`, `get_situation` and `list_clients` now read every result page; previously anything past the first 100 records was silently dropped (wrong totals in `get_situation`, clients not found by `list_clients`).
 - FIX: the February filter on `list_invoices` and `list_received_documents` uses the real last day of the month instead of always 29.

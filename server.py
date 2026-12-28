@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fatture in Cloud MCP Server - v2.0.1
+"""Fatture in Cloud MCP Server - v2.1.0
 
 MCP Server per integrare Fatture in Cloud con Claude AI.
 Permette di gestire fatture elettroniche italiane tramite conversazione.
@@ -11,8 +11,10 @@ License: MIT
 import calendar
 import json
 import os
+import time
 import traceback
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import fattureincloud_python_sdk as fic
 from fattureincloud_python_sdk.api.issued_documents_api import IssuedDocumentsApi
@@ -21,6 +23,7 @@ from fattureincloud_python_sdk.api.received_documents_api import ReceivedDocumen
 from fattureincloud_python_sdk.api.clients_api import ClientsApi
 from fattureincloud_python_sdk.api.companies_api import CompaniesApi
 from fattureincloud_python_sdk.api.info_api import InfoApi
+from fattureincloud_python_sdk.exceptions import ApiException
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -55,6 +58,75 @@ companies_api = CompaniesApi(api_client)
 info_api = InfoApi(api_client)
 
 app = Server("fattureincloud")
+
+
+# Stable orderings for paginated lists: without one, documents can shift between
+# pages. Only fields the FIC docs list as sortable; newest first.
+ISSUED_SORT = "-date,-number,-created_at"
+RECEIVED_SORT = "-date,-id"
+CLIENTS_SORT = "name,created_at"
+
+# FIC names received credit notes differently from issued ones.
+RECEIVED_TYPE_ALIASES = {"credit_note": "passive_credit_note"}
+# Channels a document in "Acquisti > Da registrare" can come from (agyo = SDI).
+PENDING_TYPES = ("agyo", "mail", "browser")
+
+RATE_LIMIT_RETRIES = 3
+RATE_LIMIT_MAX_WAIT = 60
+
+
+def enum_value(v):
+    """Plain value of an SDK enum: str() on it gives 'IssuedDocumentStatus.PAID'."""
+    return getattr(v, "value", v)
+
+
+def doc_to_dict(doc):
+    """to_dict() plus the amounts it leaves out: the SDK drops readOnly fields,
+    amount_gross included, even though the API returned them."""
+    d = doc.to_dict()
+    for field in ("amount_net", "amount_vat", "amount_gross"):
+        if d.get(field) is None:
+            value = getattr(doc, field, None)
+            if value is not None:
+                d[field] = value
+    return d
+
+
+def amount_or(d, field, fallback=0):
+    value = d.get(field)
+    return fallback if value is None else value
+
+
+def received_type(doc_type):
+    return RECEIVED_TYPE_ALIASES.get(doc_type, doc_type)
+
+
+def matches(query, *fields):
+    return query.lower() in " ".join(str(f) for f in fields if f is not None).lower()
+
+
+def list_result(key, rows, *fetched, query=None):
+    """Envelope of every list tool. `total` counts what matches the request;
+    `complete` is true only if every record the API announced was read."""
+    complete = all(f.complete for f in fetched)
+    scanned = sum(f.total for f in fetched)
+    result = {
+        "total": len(rows) if query and complete else scanned,
+        "returned": len(rows),
+        "complete": complete,
+    }
+    if query:
+        result["scanned"] = scanned
+    if not complete:
+        result["warning"] = INCOMPLETE_WARNING
+    result[key] = rows
+    return result
+
+
+INCOMPLETE_WARNING = (
+    "Elenco NON completo: i documenti letti non corrispondono al totale "
+    "dichiarato da Fatture in Cloud. Riprovare."
+)
 
 
 def get_total_from_doc(d):
@@ -257,7 +329,7 @@ async def list_tools():
     return [
         Tool(
             name="list_invoices",
-            description="Lista documenti emessi. Parametri: year (int), month (int opzionale), query (str opzionale), type (str opzionale: invoice, credit_note, proforma — default: invoice)",
+            description="Lista documenti emessi. Parametri: year (int), month (int opzionale), query (str opzionale), type (str opzionale: invoice, credit_note, proforma — default: invoice). Legge tutte le pagine; restituisce {total, returned, complete, documents}: se complete è false l'elenco non è affidabile.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -296,7 +368,7 @@ async def list_tools():
         ),
         Tool(
             name="list_clients",
-            description="Lista clienti",
+            description="Lista clienti. Legge tutte le pagine; restituisce {total, returned, complete, clients}.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -521,13 +593,13 @@ async def list_tools():
         ),
         Tool(
             name="list_received_documents",
-            description="Lista fatture PASSIVE (ricevute dai fornitori). Parametri: year, month (opzionale), type (opzionale: expense, credit_note)",
+            description="Lista fatture PASSIVE (ricevute dai fornitori). Parametri: year, month (opzionale), type (opzionale), query (opzionale: fornitore, descrizione o numero fattura). Legge tutte le pagine; restituisce {total, returned, complete, documents}: se complete è false l'elenco non è affidabile. Non include i documenti 'Da registrare' (vedi list_pending_received_documents).",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "year": {"type": "integer", "description": "Anno"},
                     "month": {"type": "integer", "description": "Mese 1-12 (opzionale)"},
-                    "type": {"type": "string", "description": "Tipo: expense, credit_note (default: expense)"},
+                    "type": {"type": "string", "description": "Tipo: expense (default), passive_credit_note (accetta anche credit_note), passive_delivery_note, self_invoice"},
                     "query": {"type": "string", "description": "Filtro testuale (opzionale)"}
                 },
                 "required": ["year"]
@@ -535,8 +607,20 @@ async def list_tools():
             annotations=_ann(read_only=True, idempotent=True),
         ),
         Tool(
+            name="list_pending_received_documents",
+            description="Lista documenti passivi in attesa ('Acquisti > Da registrare'): ricevuti ma non ancora registrati tra le spese, quindi assenti da list_received_documents e get_situation. Restituisce {total, returned, complete, documents}. Read-only: la registrazione si fa solo dal sito di Fatture in Cloud.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string", "enum": list(PENDING_TYPES), "description": "Canale di arrivo: agyo (SDI), mail, browser (opzionale, default: tutti)"},
+                    "query": {"type": "string", "description": "Filtro su fornitore, oggetto o nome file (opzionale)"}
+                }
+            },
+            annotations=_ann(read_only=True, idempotent=True),
+        ),
+        Tool(
             name="get_situation",
-            description="Dashboard anno: fatturato netto (fatture - NDC), incassato, da incassare, costi, margine. Supporta filtro per cliente.",
+            description="Dashboard anno: fatturato netto (fatture - NDC), incassato, da incassare, costi (al netto delle note di credito passive), margine calcolato sugli imponibili. Supporta filtro per cliente.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -599,16 +683,54 @@ async def list_tools():
     ]
 
 
+def _call_with_backoff(api_fn, **kwargs):
+    """Retry on 429, honouring Retry-After when it is short enough to wait."""
+    for attempt in range(RATE_LIMIT_RETRIES + 1):
+        try:
+            return api_fn(**kwargs)
+        except ApiException as e:
+            if e.status != 429 or attempt == RATE_LIMIT_RETRIES:
+                raise
+            headers = {k.lower(): v for k, v in dict(e.headers or {}).items()}
+            try:
+                wait = float(headers.get("retry-after"))
+            except (TypeError, ValueError):
+                wait = 2 ** attempt
+            if wait > RATE_LIMIT_MAX_WAIT:
+                raise
+            time.sleep(max(wait, 0))
+
+
 def _list_all(api_fn, **kwargs):
     """Chiama api_fn scorrendo tutte le pagine (per_page=100) e restituisce
-    un oggetto con .data contenente tutti i documenti."""
-    from types import SimpleNamespace
-    first = api_fn(per_page=100, page=1, **kwargs)
-    data = list(first.data or [])
-    last_page = getattr(first, "last_page", 1) or 1
-    for page in range(2, last_page + 1):
-        data.extend(api_fn(per_page=100, page=page, **kwargs).data or [])
-    return SimpleNamespace(data=data, last_page=1)  # già scorse tutte le pagine
+    un oggetto con .data (documenti senza duplicati), .total e .complete.
+
+    Se una pagina fallisce solleva un errore: mai un elenco parziale."""
+    data, seen = [], set()
+    page = last_page = 1
+    total = None
+    while page <= last_page:
+        try:
+            response = _call_with_backoff(api_fn, per_page=100, page=page, **kwargs)
+        except Exception as e:
+            raise RuntimeError(
+                f"Lettura interrotta alla pagina {page}"
+                f"{f' di {last_page}' if page > 1 else ''}: nessun risultato restituito "
+                f"perché l'elenco sarebbe parziale. Causa: {e}"
+            ) from e
+        last_page = getattr(response, "last_page", 1) or 1
+        total = getattr(response, "total", None)
+        for doc in (response.data or []):
+            doc_id = getattr(doc, "id", None)
+            if doc_id is not None:
+                if doc_id in seen:
+                    continue
+                seen.add(doc_id)
+            data.append(doc)
+        page += 1
+    if total is None:
+        total = len(data)
+    return SimpleNamespace(data=data, total=total, complete=len(data) == total)
 
 
 @app.call_tool()
@@ -626,7 +748,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 q = f"date >= '{year}-{month:02d}-01' and date <= '{year}-{month:02d}-{last_day}'"
 
             response = _list_all(
-                issued_api.list_issued_documents, company_id=COMPANY_ID, type=doc_type, q=q, fieldset="detailed"
+                issued_api.list_issued_documents, company_id=COMPANY_ID, type=doc_type, q=q, fieldset="detailed",
+                sort=ISSUED_SORT,
             )
             invoices = []
             for doc in (response.data or []):
@@ -642,12 +765,10 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 }
                 if d.get("rc_center"):
                     inv["revenue_center"] = d["rc_center"]
-                if query:
-                    search_text = f"{inv['client']} {inv['subject']} {inv['description']}".lower()
-                    if query.lower() not in search_text:
-                        continue
+                if query and not matches(query, inv["number"], inv["client"], inv["subject"], inv["description"]):
+                    continue
                 invoices.append(inv)
-            return [TextContent(type="text", text=json.dumps(invoices, indent=2, ensure_ascii=False))]
+            return [TextContent(type="text", text=json.dumps(list_result("documents", invoices, response, query=query), indent=2, ensure_ascii=False))]
 
         elif name == "get_invoice":
             doc_id = arguments["document_id"]
@@ -673,7 +794,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 payments.append({
                     "amount": p.get("amount"),
                     "due_date": str(p.get("due_date", "")),
-                    "status": str(p.get("status", "")).replace("IssuedDocumentStatus.", ""),
+                    "status": enum_value(p.get("status")) or "",
                     "paid_date": str(p.get("paid_date", "")) if p.get("paid_date") else None,
                     "payment_account_id": pa.get("id") if isinstance(pa, dict) else None
                 })
@@ -717,17 +838,17 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "list_clients":
             query = arguments.get("query")
-            response = _list_all(clients_api.list_clients, company_id=COMPANY_ID)
+            response = _list_all(clients_api.list_clients, company_id=COMPANY_ID, sort=CLIENTS_SORT)
             clients = []
             for c in (response.data or []):
                 cd = c.to_dict()
                 client = {"id": cd.get("id"), "name": cd.get("name"),
                           "vat": cd.get("vat_number"), "tax_code": cd.get("tax_code"),
                           "email": cd.get("email")}
-                if query and query.lower() not in (client['name'] or '').lower():
+                if query and not matches(query, client["name"]):
                     continue
                 clients.append(client)
-            return [TextContent(type="text", text=json.dumps(clients, indent=2, ensure_ascii=False))]
+            return [TextContent(type="text", text=json.dumps(list_result("clients", clients, response, query=query), indent=2, ensure_ascii=False))]
 
         elif name == "get_company_info":
             response = companies_api.get_company_info(company_id=COMPANY_ID)
@@ -1226,31 +1347,66 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         elif name == "list_received_documents":
             year = arguments.get("year", datetime.now().year)
             month = arguments.get("month")
-            doc_type = arguments.get("type", "expense")
+            doc_type = received_type(arguments.get("type", "expense"))
             query = arguments.get("query")
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
             if month:
                 last_day = 31 if month in [1,3,5,7,8,10,12] else 30 if month in [4,6,9,11] else calendar.monthrange(year, 2)[1]
                 q = f"date >= '{year}-{month:02d}-01' and date <= '{year}-{month:02d}-{last_day}'"
             response = _list_all(
-                received_api.list_received_documents, company_id=COMPANY_ID, type=doc_type, q=q, fieldset="detailed"
+                received_api.list_received_documents, company_id=COMPANY_ID, type=doc_type, q=q, fieldset="detailed",
+                sort=RECEIVED_SORT,
             )
             docs = []
-            for doc in (response.data or []):
-                d = doc.to_dict()
+            for doc in response.data:
+                d = doc_to_dict(doc)
                 supplier_name = d.get('entity', {}).get('name', '') if d.get('entity') else ''
                 desc = d.get('description', '') or ''
-                if query and query.lower() not in f"{supplier_name} {desc}".lower():
+                if query and not matches(query, supplier_name, desc, d.get("invoice_number")):
                     continue
                 entry = {
-                    "id": d.get("id"), "number": d.get("number"),
+                    "id": d.get("id"), "number": d.get("invoice_number"),
                     "date": str(d.get("date", "")), "supplier": supplier_name,
-                    "description": desc[:80], "total": d.get('amount_gross') or d.get('amount_net') or 0
+                    "description": desc[:80],
+                    "amount_net": d.get("amount_net"), "amount_vat": d.get("amount_vat"),
+                    "total": amount_or(d, "amount_gross", amount_or(d, "amount_net")),
                 }
                 if d.get("rc_center"):
                     entry["cost_center"] = d["rc_center"]
                 docs.append(entry)
-            return [TextContent(type="text", text=json.dumps(docs, indent=2, ensure_ascii=False))]
+            return [TextContent(type="text", text=json.dumps(list_result("documents", docs, response, query=query), indent=2, ensure_ascii=False))]
+
+        elif name == "list_pending_received_documents":
+            query = arguments.get("query")
+            source = arguments.get("type")
+            fetched, docs = [], []
+            for pending_type in ([source] if source else PENDING_TYPES):
+                response = _list_all(
+                    received_api.list_pending_received_documents,
+                    company_id=COMPANY_ID, type=pending_type, fieldset="detailed",
+                )
+                fetched.append(response)
+                for doc in response.data:
+                    d = doc_to_dict(doc)
+                    # "emssion_date" is how the API spells it
+                    emission = d.get("emssion_date") or d.get("emission_date")
+                    if query and not matches(query, d.get("supplier_name"), d.get("subject"), d.get("filename")):
+                        continue
+                    docs.append({
+                        "id": d.get("id"),
+                        "source": pending_type,
+                        "document_type": enum_value(d.get("document_type")),
+                        "date": str(d["date"]) if d.get("date") else None,
+                        "emission_date": str(emission) if emission else None,
+                        "supplier": d.get("supplier_name"),
+                        "subject": d.get("subject"),
+                        "filename": d.get("filename"),
+                        "amount_net": d.get("amount_net"),
+                        "amount_vat": d.get("amount_vat"),
+                        "total": d.get("amount_gross"),
+                        "import_error": d.get("import_error"),
+                    })
+            return [TextContent(type="text", text=json.dumps(list_result("documents", docs, *fetched, query=query), indent=2, ensure_ascii=False))]
 
         elif name == "get_situation":
             year = arguments.get("year", datetime.now().year)
@@ -1258,26 +1414,33 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
 
             emesse_resp = _list_all(
-                issued_api.list_issued_documents, company_id=COMPANY_ID, type="invoice", q=q, fieldset="detailed"
+                issued_api.list_issued_documents, company_id=COMPANY_ID, type="invoice", q=q, fieldset="detailed",
+                sort=ISSUED_SORT,
             )
             ndc_resp = _list_all(
-                issued_api.list_issued_documents, company_id=COMPANY_ID, type="credit_note", q=q, fieldset="detailed"
+                issued_api.list_issued_documents, company_id=COMPANY_ID, type="credit_note", q=q, fieldset="detailed",
+                sort=ISSUED_SORT,
             )
 
             totale_fatturato = totale_incassato = totale_ndc = 0
+            da_incassare = imponibile_ricavi = 0
             fatture_non_pagate = []
 
             for doc in (emesse_resp.data or []):
-                d = doc.to_dict()
+                d = doc_to_dict(doc)
                 client_name = d.get('entity', {}).get('name', '') if d.get('entity') else ''
                 if client_filter and client_filter not in client_name.lower():
                     continue
                 totale_fatturato += get_total_from_doc(d)
+                imponibile_ricavi += amount_or(d, 'amount_net')
+                if not d.get('payments_list'):
+                    da_incassare += get_total_from_doc(d)
                 for p in d.get('payments_list', []):
-                    status = str(p.get('status', '')).replace('IssuedDocumentStatus.', '')
+                    status = enum_value(p.get('status'))
                     if status == 'paid':
                         totale_incassato += p.get('amount', 0)
                     elif status == 'not_paid':
+                        da_incassare += p.get('amount', 0)
                         fatture_non_pagate.append({
                             "number": d.get("number"),
                             "client": client_name,
@@ -1286,23 +1449,41 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                         })
 
             for doc in (ndc_resp.data or []):
-                d = doc.to_dict()
+                d = doc_to_dict(doc)
                 client_name = d.get('entity', {}).get('name', '') if d.get('entity') else ''
                 if client_filter and client_filter not in client_name.lower():
                     continue
                 totale_ndc += abs(get_total_from_doc(d))
+                # A settled credit note no longer reduces what is still owed
+                da_incassare -= sum(
+                    abs(p.get('amount', 0)) for p in d.get('payments_list', [])
+                    if enum_value(p.get('status')) == 'not_paid'
+                )
+                imponibile_ricavi -= abs(amount_or(d, 'amount_net'))
 
             fatturato_netto = totale_fatturato - totale_ndc
 
-            totale_costi = 0
+            fetched = [emesse_resp, ndc_resp]
+            spese = ndc_passive = imponibile_costi = 0
             if not client_filter:
-                ricevute_resp = _list_all(
-                    received_api.list_received_documents, company_id=COMPANY_ID, type="expense", q=q, fieldset="detailed"
-                )
-                totale_costi = sum(
-                    d.to_dict().get('amount_gross') or d.to_dict().get('amount_net') or 0
-                    for d in (ricevute_resp.data or [])
-                )
+                for tipo in ("expense", "passive_credit_note"):
+                    ricevute_resp = _list_all(
+                        received_api.list_received_documents, company_id=COMPANY_ID, type=tipo, q=q,
+                        fieldset="detailed", sort=RECEIVED_SORT,
+                    )
+                    fetched.append(ricevute_resp)
+                    for doc in ricevute_resp.data:
+                        d = doc_to_dict(doc)
+                        netto = amount_or(d, "amount_net")
+                        lordo = amount_or(d, "amount_gross", netto)
+                        if tipo == "expense":
+                            spese += lordo
+                            imponibile_costi += netto
+                        else:
+                            ndc_passive += abs(lordo)
+                            imponibile_costi -= abs(netto)
+            totale_costi = spese - ndc_passive
+            completo = all(f.complete for f in fetched)
 
             fatture_non_pagate.sort(key=lambda x: x.get('due_date', ''))
             result = {
@@ -1312,18 +1493,25 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "note_credito": round(totale_ndc, 2),
                 "fatturato_netto": round(fatturato_netto, 2),
                 "incassato": round(totale_incassato, 2),
-                "da_incassare": round(fatturato_netto - totale_incassato, 2),
+                "da_incassare": round(da_incassare, 2),
                 "costi_totali": round(totale_costi, 2) if not client_filter else "N/A (filtro cliente attivo)",
-                "margine_lordo": round(fatturato_netto - totale_costi, 2) if not client_filter else "N/A",
+                "note_credito_passive": round(ndc_passive, 2) if not client_filter else "N/A",
+                "ricavi_imponibile": round(imponibile_ricavi, 2),
+                "costi_imponibile": round(imponibile_costi, 2) if not client_filter else "N/A",
+                "margine_lordo": round(imponibile_ricavi - imponibile_costi, 2) if not client_filter else "N/A",
+                "nota": "Fatturato, incassato e costi_totali sono IVA inclusa; margine_lordo = ricavi_imponibile - costi_imponibile (IVA esclusa). Note di credito già sottratte.",
+                "completo": completo,
                 "prossime_scadenze": fatture_non_pagate[:10]
             }
+            if not completo:
+                result["warning"] = INCOMPLETE_WARNING
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "check_numeration":
             year = arguments.get("year", datetime.now().year)
             q = f"date >= '{year}-01-01' and date <= '{year}-12-31'"
             response = _list_all(
-                issued_api.list_issued_documents, company_id=COMPANY_ID, type="invoice", q=q
+                issued_api.list_issued_documents, company_id=COMPANY_ID, type="invoice", q=q, sort=ISSUED_SORT
             )
             docs = [d.to_dict() for d in (response.data or [])]
             if not docs:
@@ -1352,8 +1540,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "last_number": numbers[-1] if numbers else None,
                 "continuous": len(gaps) == 0,
                 "status": "✓ Numerazione continua" if len(gaps) == 0 else f"⚠ Trovati {len(gaps)} problemi",
-                "gaps": gaps
+                "gaps": gaps,
+                "complete": response.complete,
             }
+            if not response.complete:
+                result["warning"] = INCOMPLETE_WARNING
             return [TextContent(type="text", text=json.dumps(result, indent=2, ensure_ascii=False))]
 
         elif name == "list_cost_centers":
@@ -1367,7 +1558,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             response = received_api.get_received_document(
                 company_id=COMPANY_ID, document_id=doc_id, fieldset="detailed"
             )
-            d = response.data.to_dict()
+            d = doc_to_dict(response.data)
             items = []
             for i in d.get("items_list", []) or []:
                 items.append({
@@ -1382,7 +1573,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 payments.append({
                     "amount": p.get("amount"),
                     "due_date": str(p.get("due_date", "")),
-                    "status": str(p.get("status", "")).replace("ReceivedDocumentStatus.", ""),
+                    "status": enum_value(p.get("status")) or "",
                     "paid_date": str(p.get("paid_date", "")) if p.get("paid_date") else None,
                 })
             result = {
@@ -1414,7 +1605,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                         "error": f"cost_center '{cost_center}' non esiste. Disponibili: {known}."
                     }, ensure_ascii=False))]
 
-            doc_type = arguments.get("type", "expense")
+            doc_type = received_type(arguments.get("type", "expense"))
             date_str = arguments.get("date", datetime.now().strftime("%Y-%m-%d"))
             amount_net = arguments["amount_net"]
             amount_vat = arguments.get("amount_vat", 0)
@@ -1442,7 +1633,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 company_id=COMPANY_ID,
                 create_received_document_request={"data": body_data}
             )
-            d = response.data.to_dict()
+            d = doc_to_dict(response.data)
             result = {
                 "success": True,
                 "id": d.get("id"),
