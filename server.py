@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fatture in Cloud MCP Server - v2.1.0
+"""Fatture in Cloud MCP Server - v2.1.1
 
 MCP Server per integrare Fatture in Cloud con Claude AI.
 Permette di gestire fatture elettroniche italiane tramite conversazione.
@@ -13,7 +13,7 @@ import json
 import os
 import time
 import traceback
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import fattureincloud_python_sdk as fic
@@ -593,13 +593,13 @@ async def list_tools():
         ),
         Tool(
             name="list_received_documents",
-            description="Lista fatture PASSIVE (ricevute dai fornitori). Parametri: year, month (opzionale), type (opzionale), query (opzionale: fornitore, descrizione o numero fattura). Legge tutte le pagine; restituisce {total, returned, complete, documents}: se complete è false l'elenco non è affidabile. Non include i documenti 'Da registrare' (vedi list_pending_received_documents).",
+            description="Lista fatture PASSIVE (ricevute dai fornitori). Parametri: year, month (opzionale), type (opzionale), query (opzionale: fornitore, descrizione o numero fattura). Legge tutte le pagine; restituisce {total, returned, complete, documents}: se complete è false l'elenco non è affidabile. Le fatture di fornitori esteri si leggono con type=\"self_invoice\": non compaiono con il tipo predefinito. Non include i documenti 'Da registrare' (vedi list_pending_received_documents).",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "year": {"type": "integer", "description": "Anno"},
                     "month": {"type": "integer", "description": "Mese 1-12 (opzionale)"},
-                    "type": {"type": "string", "description": "Tipo: expense (default), passive_credit_note (accetta anche credit_note), passive_delivery_note, self_invoice"},
+                    "type": {"type": "string", "description": "Tipo: expense (default), passive_credit_note (accetta anche credit_note), passive_delivery_note, self_invoice (autofatture, cioè fatture estere)"},
                     "query": {"type": "string", "description": "Filtro testuale (opzionale)"}
                 },
                 "required": ["year"]
@@ -620,7 +620,7 @@ async def list_tools():
         ),
         Tool(
             name="get_situation",
-            description="Dashboard anno: fatturato netto (fatture - NDC), incassato, da incassare, costi (al netto delle note di credito passive), margine calcolato sugli imponibili. Supporta filtro per cliente.",
+            description="Dashboard anno: fatturato netto (fatture - NDC), incassato, da incassare, costi (autofatture estere incluse, al netto delle note di credito passive), margine calcolato sugli imponibili. Supporta filtro per cliente.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -699,6 +699,81 @@ def _call_with_backoff(api_fn, **kwargs):
             if wait > RATE_LIMIT_MAX_WAIT:
                 raise
             time.sleep(max(wait, 0))
+
+
+def _list_pending_page(**kwargs):
+    """One page of pending documents, read from the raw JSON.
+
+    The API sends `date` as a datetime ('2026-12-24 13:13:25') and the SDK model
+    only accepts plain dates, so SDK deserialization fails. The raw call does not
+    raise on HTTP errors either: that has to be done here."""
+    response = received_api.list_pending_received_documents_without_preload_content(**kwargs)
+    if not 200 <= response.status <= 299:
+        error = ApiException(
+            status=response.status, reason=response.reason,
+            body=response.data.decode("utf-8", "replace"),
+        )
+        error.headers = response.headers
+        raise error
+    payload = json.loads(response.data)
+    if not isinstance(payload.get("data"), list):
+        raise ValueError("risposta inattesa dall'API: manca l'elenco 'data'")
+    return SimpleNamespace(
+        last_page=payload.get("last_page"),
+        total=payload.get("total"),
+        data=[SimpleNamespace(id=d.get("id"), to_dict=lambda d=d: d) for d in payload["data"]],
+    )
+
+
+def day(value):
+    """YYYY-MM-DD from a date, a datetime or their string form; None if empty."""
+    return str(value)[:10] if value else None
+
+
+# A self-invoice and the expense it refers to can be dated some days apart.
+SELF_INVOICE_MATCH_DAYS = 31
+
+
+def split_self_invoices(self_invoices, expenses):
+    """Separate self-invoices that are the only record of a cost from those whose
+    purchase is already registered as an expense, which would count twice.
+
+    Same purchase = same supplier and taxable amount, with the same number or a
+    date within SELF_INVOICE_MATCH_DAYS. Each expense can cover one self-invoice."""
+    def supplier_keys(d):
+        entity = d.get("entity") or {}
+        name = " ".join((entity.get("name") or "").lower().split())
+        vat = (entity.get("vat_number") or "").replace(" ", "").upper()
+        return {k for k in (("name", name), ("vat", vat)) if k[1]}
+
+    def number(d):
+        return (d.get("invoice_number") or "").strip().lower()
+
+    def distance(a, b):
+        if number(a) and number(a) == number(b):
+            return -1
+        if not a.get("date") or not b.get("date"):
+            return None
+        gap = abs((date.fromisoformat(day(a["date"])) - date.fromisoformat(day(b["date"]))).days)
+        return gap if gap <= SELF_INVOICE_MATCH_DAYS else None
+
+    candidates = []
+    for i, s in enumerate(self_invoices):
+        for j, e in enumerate(expenses):
+            if (supplier_keys(s) & supplier_keys(e)
+                    and abs(amount_or(s, "amount_net") - amount_or(e, "amount_net")) < 0.01):
+                gap = distance(s, e)
+                if gap is not None:
+                    candidates.append((gap, i, j))
+    matched, used = set(), set()
+    for _, i, j in sorted(candidates):
+        if i not in matched and j not in used:
+            matched.add(i)
+            used.add(j)
+    return (
+        [d for i, d in enumerate(self_invoices) if i not in matched],
+        [d for i, d in enumerate(self_invoices) if i in matched],
+    )
 
 
 def _list_all(api_fn, **kwargs):
@@ -1382,7 +1457,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             fetched, docs = [], []
             for pending_type in ([source] if source else PENDING_TYPES):
                 response = _list_all(
-                    received_api.list_pending_received_documents,
+                    _list_pending_page,
                     company_id=COMPANY_ID, type=pending_type, fieldset="detailed",
                 )
                 fetched.append(response)
@@ -1396,8 +1471,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                         "id": d.get("id"),
                         "source": pending_type,
                         "document_type": enum_value(d.get("document_type")),
-                        "date": str(d["date"]) if d.get("date") else None,
-                        "emission_date": str(emission) if emission else None,
+                        "date": day(d.get("date")),
+                        "emission_date": day(emission),
                         "supplier": d.get("supplier_name"),
                         "subject": d.get("subject"),
                         "filename": d.get("filename"),
@@ -1464,24 +1539,33 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             fatturato_netto = totale_fatturato - totale_ndc
 
             fetched = [emesse_resp, ndc_resp]
-            spese = ndc_passive = imponibile_costi = 0
+            spese = ndc_passive = imponibile_costi = costi_autofatture = 0
+            autofatture, autofatture_escluse = [], []
             if not client_filter:
-                for tipo in ("expense", "passive_credit_note"):
+                ricevuti = {}
+                for tipo in ("expense", "passive_credit_note", "self_invoice"):
                     ricevute_resp = _list_all(
                         received_api.list_received_documents, company_id=COMPANY_ID, type=tipo, q=q,
                         fieldset="detailed", sort=RECEIVED_SORT,
                     )
                     fetched.append(ricevute_resp)
-                    for doc in ricevute_resp.data:
-                        d = doc_to_dict(doc)
-                        netto = amount_or(d, "amount_net")
-                        lordo = amount_or(d, "amount_gross", netto)
-                        if tipo == "expense":
-                            spese += lordo
-                            imponibile_costi += netto
-                        else:
-                            ndc_passive += abs(lordo)
-                            imponibile_costi -= abs(netto)
+                    ricevuti[tipo] = [doc_to_dict(doc) for doc in ricevute_resp.data]
+                for d in ricevuti["expense"]:
+                    netto = amount_or(d, "amount_net")
+                    spese += amount_or(d, "amount_gross", netto)
+                    imponibile_costi += netto
+                for d in ricevuti["passive_credit_note"]:
+                    netto = amount_or(d, "amount_net")
+                    ndc_passive += abs(amount_or(d, "amount_gross", netto))
+                    imponibile_costi -= abs(netto)
+                # Reverse charge: the VAT on a self-invoice is never paid to the
+                # supplier, so only its taxable amount is a cost.
+                autofatture, autofatture_escluse = split_self_invoices(
+                    ricevuti["self_invoice"], ricevuti["expense"]
+                )
+                costi_autofatture = sum(amount_or(d, "amount_net") for d in autofatture)
+                spese += costi_autofatture
+                imponibile_costi += costi_autofatture
             totale_costi = spese - ndc_passive
             completo = all(f.complete for f in fetched)
 
@@ -1496,10 +1580,18 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "da_incassare": round(da_incassare, 2),
                 "costi_totali": round(totale_costi, 2) if not client_filter else "N/A (filtro cliente attivo)",
                 "note_credito_passive": round(ndc_passive, 2) if not client_filter else "N/A",
+                "autofatture_estere": {
+                    "conteggiate": len(autofatture),
+                    "imponibile": round(costi_autofatture, 2),
+                    "escluse_perche_gia_tra_le_spese": [{
+                        "id": d.get("id"), "number": d.get("invoice_number"), "date": day(d.get("date")),
+                        "supplier": (d.get("entity") or {}).get("name"), "amount_net": d.get("amount_net"),
+                    } for d in autofatture_escluse],
+                } if not client_filter else "N/A",
                 "ricavi_imponibile": round(imponibile_ricavi, 2),
                 "costi_imponibile": round(imponibile_costi, 2) if not client_filter else "N/A",
                 "margine_lordo": round(imponibile_ricavi - imponibile_costi, 2) if not client_filter else "N/A",
-                "nota": "Fatturato, incassato e costi_totali sono IVA inclusa; margine_lordo = ricavi_imponibile - costi_imponibile (IVA esclusa). Note di credito già sottratte.",
+                "nota": "Fatturato, incassato e costi_totali sono IVA inclusa; margine_lordo = ricavi_imponibile - costi_imponibile (IVA esclusa). Note di credito già sottratte. I costi includono le autofatture (self_invoice, es. fornitori esteri) per il solo imponibile, perché l'IVA in reverse charge non è pagata al fornitore; quelle già registrate come spesa (stesso fornitore e imponibile, stesso numero o data entro 31 giorni) sono escluse ed elencate in autofatture_estere.",
                 "completo": completo,
                 "prossime_scadenze": fatture_non_pagate[:10]
             }

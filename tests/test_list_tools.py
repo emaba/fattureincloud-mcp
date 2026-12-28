@@ -13,9 +13,6 @@ from unittest.mock import MagicMock, patch
 
 from fattureincloud_python_sdk.exceptions import ApiException
 from fattureincloud_python_sdk.models.list_issued_documents_response import ListIssuedDocumentsResponse
-from fattureincloud_python_sdk.models.list_pending_received_documents_response import (
-    ListPendingReceivedDocumentsResponse,
-)
 from fattureincloud_python_sdk.models.list_received_documents_response import ListReceivedDocumentsResponse
 
 
@@ -145,7 +142,7 @@ def test_situation_collected_outstanding_and_margin(server):
     }
     with patch.object(server.issued_api, "list_issued_documents",
                       side_effect=lambda *, type, **k: _response(ListIssuedDocumentsResponse, issued[type])), \
-         _patch_received(server, lambda *, type, **k: _response(ListReceivedDocumentsResponse, received[type])):
+         _patch_received(server, lambda *, type, **k: _response(ListReceivedDocumentsResponse, received.get(type, []))):
         r = _call(server, "get_situation", {"year": 2026})
     assert (r["fatturato_lordo"], r["note_credito"], r["fatturato_netto"]) == (366, 61, 305)
     assert (r["incassato"], r["da_incassare"]) == (122, 244)
@@ -167,18 +164,90 @@ def test_outstanding_accounts_for_credit_note_status(server, invoice, note, expe
         assert _call(server, "get_situation", {"year": 2026})["da_incassare"] == expected
 
 
-def test_pending_documents_cover_every_channel(server):
-    def api(*, type, **kwargs):
-        rows = [{"id": 1, "type": type, "document_type": "expense", "supplier_name": "Acme",
-                 "date": "2026-12-20", "amount_net": 100, "amount_gross": 122}] if type == "agyo" else []
-        return _response(ListPendingReceivedDocumentsResponse, rows)
-    m = MagicMock(side_effect=api)
-    with patch.object(server.received_api, "list_pending_received_documents", m):
-        result = _call(server, "list_pending_received_documents", {})
-    assert [c.kwargs["type"] for c in m.call_args_list] == ["agyo", "mail", "browser"]
-    assert (result["returned"], result["complete"]) == (1, True)
-    assert result["documents"][0]["supplier"] == "Acme"
-    assert result["documents"][0]["total"] == 122
+def _raw(payload, status=200, headers=None):
+    return MagicMock(status=status, reason="", headers=headers or {}, data=json.dumps(payload).encode())
+
+
+def _patch_pending(server, side_effect):
+    # Patch the transport, so the real SDK method (which does not raise) runs.
+    return patch.object(server.api_client, "call_api",
+                        side_effect=lambda method, url, *a, **k: MagicMock(response=side_effect(url)))
+
+
+def _pending(id):
+    return {"id": id, "type": "agyo", "document_type": "expense", "supplier_name": "Acme",
+            "date": "2026-12-24 13:13:25", "emssion_date": "2026-12-23",
+            "amount_net": 100, "amount_gross": 122}
+
+
+@pytest.mark.parametrize("args,channels", [({}, 3), ({"type": "agyo"}, 1)])
+def test_pending_documents_accept_datetimes_and_paginate(server, args, channels):
+    urls = []
+
+    def api(url):
+        urls.append(url)
+        if "type=agyo" not in url:
+            return _raw({"last_page": 1, "total": 0, "data": []})
+        page = 2 if "&page=2" in url or "?page=2" in url else 1
+        return _raw({"last_page": 2, "total": 2, "data": [_pending(page)]})
+    with _patch_pending(server, api):
+        result = _call(server, "list_pending_received_documents", args)
+    assert len(urls) == channels + 1
+    assert (result["total"], result["returned"], result["complete"]) == (2, 2, True)
+    doc = result["documents"][0]
+    assert (doc["date"], doc["emission_date"], doc["total"]) == ("2026-12-24", "2026-12-23", 122)
+
+
+def test_pending_http_error_is_not_an_empty_list(server):
+    with _patch_pending(server, lambda url: _raw({"error": {}}, status=401)):
+        assert _text(server, "list_pending_received_documents", {}).startswith("Errore")
+
+
+def test_pending_retries_on_rate_limit(server):
+    answers = [_raw({}, 429, {"Retry-After": "3"}), _raw({"last_page": 1, "total": 0, "data": []})]
+    with _patch_pending(server, lambda url: answers.pop(0)):
+        assert _call(server, "list_pending_received_documents", {"type": "agyo"})["complete"] is True
+    server.time.sleep.assert_called_once_with(3)
+
+
+def _situation(server, **received):
+    with patch.object(server.issued_api, "list_issued_documents",
+                      side_effect=lambda **k: _response(ListIssuedDocumentsResponse, [])), \
+         _patch_received(server, lambda *, type, **k: _response(
+             ListReceivedDocumentsResponse, received.get(type, []))):
+        return _call(server, "get_situation", {"year": 2026})
+
+
+def _dated(doc, day):
+    return {**doc, "date": day}
+
+
+def test_situation_counts_self_invoices_without_vat(server):
+    r = _situation(server, expense=[_received(1)],
+                   self_invoice=[_received(2, "M-1", 200, 244, "Foreign Ltd", "self_invoice")])
+    assert (r["costi_totali"], r["costi_imponibile"], r["margine_lordo"]) == (322, 300, -300)
+    assert (r["autofatture_estere"]["conteggiate"], r["autofatture_estere"]["imponibile"]) == (1, 200)
+    assert "self_invoice" in r["nota"]
+
+
+@pytest.mark.parametrize("expense,counted", [
+    (_dated(_received(1, "X", 20, 20, "foreign ltd"), "2026-12-10"), 0),   # close date
+    (_dated(_received(1, "C-9", 20, 20, "Foreign Ltd"), "2026-03-01"), 0),  # same number
+    (_dated(_received(1, "X", 20, 20, "Foreign Ltd"), "2026-06-01"), 1),    # another month
+    (_dated(_received(1, "X", 21, 21, "Foreign Ltd"), "2026-12-23"), 1),    # other amount
+    (_dated(_received(1, "X", 20, 20, "Other Ltd"), "2026-12-23"), 1),    # other supplier
+])
+def test_self_invoice_already_registered_is_not_counted_twice(server, expense, counted):
+    r = _situation(server, expense=[expense],
+                   self_invoice=[_received(2, "C-9", 20, 24.4, "Foreign Ltd", "self_invoice")])
+    assert r["autofatture_estere"]["conteggiate"] == counted
+    assert len(r["autofatture_estere"]["escluse_perche_gia_tra_le_spese"]) == 1 - counted
+
+
+def test_one_expense_covers_only_one_self_invoice(server):
+    r = _situation(server, expense=[_received(1, "X", 20, 20, "Foreign Ltd")],
+                   self_invoice=[_received(i, f"C-{i}", 20, 24.4, "Foreign Ltd", "self_invoice") for i in (2, 3)])
+    assert (r["autofatture_estere"]["conteggiate"], r["costi_imponibile"]) == (1, 40)
 
 
 def test_every_runtime_tool_is_declared_in_manifest(server):

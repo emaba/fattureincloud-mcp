@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.1
+- FIX: `list_pending_received_documents` failed on every document whose `date` carries a time: the API sends a datetime, the SDK model only accepts dates. The raw response is read instead, and HTTP errors are still raised.
+- FIX: `get_situation` costs ignored `self_invoice` documents (foreign suppliers). They are now included for their taxable amount only (reverse-charge VAT is not paid to the supplier). Those already registered as an expense (same supplier and taxable amount, same number or dates within 31 days) are left out and listed in the new `autofatture_estere` field.
+- DOCS: `list_received_documents` says that foreign invoices need `type="self_invoice"`.
+
 ## v2.1.0
 - FIX: `get_situation` always reported `incassato` = 0 and no `prossime_scadenze`, because SDK enum members were compared with plain strings. `da_incassare` is now the sum of unpaid instalments, less unpaid credit notes. `get_invoice` payment statuses are now `paid` / `not_paid` instead of `PAID` / `NOT_PAID`.
 - FIX: `get_situation` margin subtracted net costs from VAT-inclusive revenue. `margine_lordo` is now computed on taxable amounts (new `ricavi_imponibile`, `costi_imponibile`), `costi_totali` is VAT-inclusive like the revenue figures, and received credit notes are subtracted from costs (new `note_credito_passive`).
